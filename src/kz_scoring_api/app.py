@@ -10,7 +10,7 @@ from fastapi.security import APIKeyHeader
 
 from . import __version__
 from .config import Settings, get_settings
-from .lookup import LookupService
+from .lookup import LookupService, resolve_phone_hash
 from .models import MultiInputItem
 from .pipeline_client import (
     PipelineFailedError,
@@ -176,12 +176,20 @@ def build_app(settings: Settings | None = None) -> FastAPI:
     )
     async def single(
         iin: str = Query(..., min_length=12, max_length=12, pattern=r"^\d{12}$"),
+        # AGG-170: three alternative msisdn forms — the caller supplies
+        # whichever it already has. Resolution precedence inside:
+        # phone_sha256_salt > phone_plus > phone (see lookup.resolve_phone_hash).
         phone: str | None = Query(default=None, pattern=r"^\d{6,15}$"),
+        phone_plus: str | None = Query(default=None, pattern=r"^\d{6,15}$"),
+        phone_sha256_salt: str | None = Query(
+            default=None, pattern=r"^[0-9a-f]{64}$",
+        ),
         lookup: LookupService = Depends(get_lookup_service),
         _api_key: str = Security(api_key_header),
     ) -> JSONResponse:
+        phone_hash = resolve_phone_hash(phone, phone_plus, phone_sha256_salt)
         try:
-            result = await lookup.lookup(iin, phone)
+            result = await lookup.lookup(iin, phone_hash)
         except PipelineTimeoutError as exc:
             raise HTTPException(status_code=408, detail=str(exc)) from exc
         except PipelineUnavailableError as exc:
@@ -203,7 +211,13 @@ def build_app(settings: Settings | None = None) -> FastAPI:
         lookup: LookupService = Depends(get_lookup_service),
         _api_key: str = Security(api_key_header),
     ) -> JSONResponse:
-        pairs = [(it.iin, it.phone) for it in items]
+        pairs = [
+            (
+                it.iin,
+                resolve_phone_hash(it.phone, it.phone_plus, it.phone_sha256_salt),
+            )
+            for it in items
+        ]
         results = await lookup.lookup_many(pairs)
 
         any_unavailable = any(

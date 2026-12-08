@@ -1,6 +1,10 @@
 import pytest
 
-from kz_scoring_api.hashing import compute_row_id_full, compute_row_id_iin
+from kz_scoring_api.hashing import (
+    compute_row_id_full,
+    compute_row_id_iin,
+    hash_phone,
+)
 from kz_scoring_api.pipeline_client import (
     PipelineTimeoutError,
     PipelineUnavailableError,
@@ -36,13 +40,16 @@ async def test_lookup_iin_only_found_returns_list(
 async def test_lookup_with_phone_found_returns_object(
     settings, fake_pipelines, fake_secrets, lookup_service
 ):
+    # AGG-170: LookupService.lookup's 2nd arg is now the already-hashed
+    # msisdn (SUBS_KEY_SHA256), resolved at the HTTP-boundary layer.
     salt_pkb = fake_secrets.salt_bytes
+    phone_hash = hash_phone("7000000028")
     row_id = compute_row_id_full(
-        salt_pkb, "801217301434", "7000000028", settings.iin_salt
+        salt_pkb, "801217301434", phone_hash, settings.iin_salt,
     )
     fake_pipelines.set(row_id, "x\n42\n")
 
-    result = await lookup_service.lookup("801217301434", "7000000028")
+    result = await lookup_service.lookup("801217301434", phone_hash)
 
     assert result == {"x": "42"}
     assert (
@@ -60,7 +67,9 @@ async def test_lookup_iin_only_not_found_returns_none(lookup_service):
 
 @pytest.mark.asyncio
 async def test_lookup_with_phone_not_found_returns_none(lookup_service):
-    result = await lookup_service.lookup("801217301434", "7000000028")
+    result = await lookup_service.lookup(
+        "801217301434", hash_phone("7000000028"),
+    )
     assert result is None
 
 

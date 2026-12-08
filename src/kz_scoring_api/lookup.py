@@ -4,7 +4,12 @@ import uuid
 from typing import Any
 
 from .config import Settings
-from .hashing import compute_row_id_full, compute_row_id_iin
+from .hashing import (
+    compute_row_id_full,
+    compute_row_id_iin,
+    hash_phone,
+    hash_phone_plus,
+)
 from .pipeline_client import (
     PipelineFailedError,
     PipelineTimeoutError,
@@ -14,6 +19,28 @@ from .pipeline_client import (
 from .scoring import ScoringService
 from .secrets import VaulteeSecretsClient
 from .tsv import parse_tsv
+
+
+def resolve_phone_hash(
+    phone: str | None = None,
+    phone_plus: str | None = None,
+    phone_sha256_salt: str | None = None,
+) -> str | None:
+    """Pick which representation of the msisdn to feed row_id_full.
+
+    Precedence: a client-provided raw hash wins over any plain input,
+    then the `+7`-prefixed variant, then the bare SUBS_KEY form. Any
+    non-None, non-empty value selects. Returns None if the caller is
+    doing an IIN-only lookup — upstream dispatches to the iin-only
+    template in that case.
+    """
+    if phone_sha256_salt:
+        return phone_sha256_salt
+    if phone_plus:
+        return hash_phone_plus(phone_plus)
+    if phone:
+        return hash_phone(phone)
+    return None
 
 logger = logging.getLogger(__name__)
 
@@ -55,14 +82,16 @@ class LookupService:
             else self._settings.lookup_iin_only_template_id
         )
 
-    async def _run_one(self, iin: str, phone: str | None) -> LookupResult:
+    async def _run_one(
+        self, iin: str, phone_hash: str | None,
+    ) -> LookupResult:
         salt_pkb = await self._salt_pkb()
         # Which jinja variable the pipeline template expects for the initiator
         # vaultee-secrets URL. `beeline_secrets_url` on the BLN-side lookup
         # templates, `fcb_secrets_url` on the symmetric PKB-side ones. Field
         # is configurable so one image serves both sides.
         secrets_ctx_key = self._settings.pipeline_secrets_context_key
-        if phone is None:
+        if phone_hash is None:
             row_id = compute_row_id_iin(salt_pkb, iin, self._settings.iin_salt)
             context = {
                 "row_id_iin": row_id,
@@ -71,7 +100,7 @@ class LookupService:
             template_id = self._template_id(has_phone=False)
         else:
             row_id = compute_row_id_full(
-                salt_pkb, iin, phone, self._settings.iin_salt
+                salt_pkb, iin, phone_hash, self._settings.iin_salt,
             )
             context = {
                 "row_id_full": row_id,
@@ -99,7 +128,7 @@ class LookupService:
         rows = parse_tsv(payload)
         if self._scoring is not None:
             self._scoring.score_rows(rows)
-        return self._shape(rows, has_phone=phone is not None)
+        return self._shape(rows, has_phone=phone_hash is not None)
 
     @staticmethod
     def _shape(rows: list[dict[str, Any]], has_phone: bool) -> LookupResult:
@@ -114,16 +143,18 @@ class LookupService:
             return rows[0]
         return rows
 
-    async def lookup(self, iin: str, phone: str | None) -> LookupResult:
+    async def lookup(
+        self, iin: str, phone_hash: str | None,
+    ) -> LookupResult:
         async with self._sem:
-            return await self._run_one(iin, phone)
+            return await self._run_one(iin, phone_hash)
 
     async def lookup_many(
-        self, items: list[tuple[str, str | None]]
+        self, items: list[tuple[str, str | None]],
     ) -> list[LookupResult | Exception]:
-        async def _safe(iin: str, phone: str | None):
+        async def _safe(iin: str, phone_hash: str | None):
             try:
-                return await self.lookup(iin, phone)
+                return await self.lookup(iin, phone_hash)
             except (
                 PipelineTimeoutError,
                 PipelineUnavailableError,
