@@ -1,6 +1,10 @@
 import pytest
 
-from kz_scoring_api.hashing import compute_row_id_full, compute_row_id_iin
+from kz_scoring_api.hashing import (
+    compute_row_id_full,
+    compute_row_id_iin,
+    hash_phone,
+)
 from kz_scoring_api.pipeline_client import (
     PipelineTimeoutError,
     PipelineUnavailableError,
@@ -35,8 +39,13 @@ def test_single_iin_only_not_found_returns_null(test_client):
 def test_single_iin_phone_found_returns_object(
     test_client, settings, fake_pipelines, fake_secrets
 ):
+    # AGG-170: /single?phone= hashes the msisdn (SHA256('7'||phone)) before
+    # HMAC; the fake replica keyed by the hashed row_id finds the row.
     row_id = compute_row_id_full(
-        fake_secrets.salt_bytes, "801217301434", "7000000028", settings.iin_salt
+        fake_secrets.salt_bytes,
+        "801217301434",
+        hash_phone("7000000028"),
+        settings.iin_salt,
     )
     fake_pipelines.set(row_id, "a\tb\n1\t2\n")
 
@@ -45,6 +54,25 @@ def test_single_iin_phone_found_returns_object(
     )
     assert r.status_code == 200
     assert r.json() == {"a": "1", "b": "2"}
+
+
+def test_single_iin_phone_sha256_salt_bypasses_hashing(
+    test_client, settings, fake_pipelines, fake_secrets
+):
+    # Callers that already hold the replica's hashed SUBS_KEY form pass
+    # it via phone_sha256_salt and skip the api-side SHA-256.
+    phone_hash = "a" * 64
+    row_id = compute_row_id_full(
+        fake_secrets.salt_bytes, "801217301434", phone_hash, settings.iin_salt
+    )
+    fake_pipelines.set(row_id, "x\n9\n")
+
+    r = test_client.get(
+        "/single",
+        params={"iin": "801217301434", "phone_sha256_salt": phone_hash},
+    )
+    assert r.status_code == 200
+    assert r.json() == {"x": "9"}
 
 
 def test_single_iin_phone_not_found_returns_null(test_client):
@@ -94,9 +122,13 @@ def test_multi_mixed_shapes_and_null_for_not_found(
     iin_d = "444444444444"
 
     a_row = compute_row_id_iin(salt, iin_a, settings.iin_salt)
-    b_row = compute_row_id_full(salt, iin_b, "7000000028", settings.iin_salt)
+    b_row = compute_row_id_full(
+        salt, iin_b, hash_phone("7000000028"), settings.iin_salt,
+    )
     c_row = compute_row_id_iin(salt, iin_c, settings.iin_salt)
-    d_row = compute_row_id_full(salt, iin_d, "7000000099", settings.iin_salt)
+    d_row = compute_row_id_full(
+        salt, iin_d, hash_phone("7000000099"), settings.iin_salt,
+    )
 
     fake_pipelines.set(a_row, "f\n10\n20\n")  # iin-only found → array
     fake_pipelines.set(b_row, "f\n42\n")  # iin+phone found → object
